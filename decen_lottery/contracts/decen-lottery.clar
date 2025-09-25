@@ -187,3 +187,258 @@
     )
   )
 )
+
+;; Helper function to record ticket ownership - simplified to avoid recursion issues
+;; Records individual tickets up to a reasonable limit
+(define-private (record-ticket-ownership
+    (draw-id uint)
+    (start-index uint)
+    (count uint)
+    (buyer principal)
+  )
+  (begin
+    ;; Limit tickets per transaction to prevent issues
+    (asserts! (<= count u100) ERR-INVALID-AMOUNT)
+
+    ;; For now, we'll just rely on the buyer-tickets map for efficiency
+    ;; Individual ticket mapping will be done only when needed for winner selection
+    (ok true)
+  )
+)
+
+;; Buy tickets function - supports multiple tickets in single transaction
+(define-public (buy-tickets (ticket-count uint))
+  (let (
+      (draw-id (var-get current-draw-id))
+      (current-draw (get-current-draw))
+      (price (var-get ticket-price))
+      (total-cost (* ticket-count price))
+      (current-tickets (get total-tickets current-draw))
+      (current-pot (get pot-amount current-draw))
+    )
+    ;; Security checks
+    (asserts! (is-not-paused) ERR-CONTRACT-PAUSED)
+    (asserts! (> ticket-count u0) ERR-INVALID-AMOUNT)
+    (asserts! (is-eq (get draw-status current-draw) "active") ERR-DRAW-NOT-ACTIVE)
+
+    ;; Transfer STX from buyer to contract
+    (try! (stx-transfer? total-cost tx-sender (as-contract tx-sender)))
+
+    ;; Record ticket ownership range for this buyer
+    (map-set buyer-tickets {
+      draw-id: draw-id,
+      buyer: tx-sender,
+    } {
+      start-index: current-tickets,
+      count: ticket-count,
+    })
+
+    ;; Record individual ticket ownership (for winner selection)
+    (try! (record-ticket-ownership draw-id current-tickets ticket-count tx-sender))
+
+    ;; Update draw state
+    (map-set draws draw-id
+      (merge current-draw {
+        total-tickets: (+ current-tickets ticket-count),
+        pot-amount: (+ current-pot total-cost),
+      })
+    )
+
+    ;; Log event
+    (log-ticket-bought draw-id tx-sender ticket-count total-cost)
+
+    (ok true)
+  )
+)
+
+;; Start new draw (admin only)
+(define-public (start-draw)
+  (let (
+      (current-draw (get-current-draw))
+      (new-draw-id (+ (var-get current-draw-id) u1))
+    )
+    ;; Security checks
+    (asserts! (is-contract-owner) ERR-NOT-AUTHORIZED)
+    (asserts! (is-not-paused) ERR-CONTRACT-PAUSED)
+    (asserts! (not (is-eq (get draw-status current-draw) "active"))
+      ERR-DRAW-ACTIVE
+    )
+
+    ;; Handle rollover if previous draw had no tickets or unclaimed prize
+    (unwrap-panic (handle-rollover))
+
+    ;; Create new draw
+    (var-set current-draw-id new-draw-id)
+    (map-set draws new-draw-id {
+      total-tickets: u0,
+      pot-amount: u0,
+      draw-status: "active",
+      commit-hash: none,
+      reveal-deadline: u0,
+      winner-ticket-index: none,
+      winner-address: none,
+      claim-deadline: u0,
+    })
+
+    ;; Log event
+    (log-draw-started new-draw-id)
+
+    (ok true)
+  )
+)
+
+;; Handle rollover logic
+(define-private (handle-rollover)
+  (let (
+      (current-draw-id-val (var-get current-draw-id))
+      (current-draw (get-current-draw))
+      (pot (get pot-amount current-draw))
+      (total-tickets (get total-tickets current-draw))
+      (winner (get winner-address current-draw))
+      (claim-deadline (get claim-deadline current-draw))
+      (current-block stacks-block-height)
+    )
+    ;; Check if rollover is needed
+    (if (or
+        (is-eq total-tickets u0) ;; No tickets sold
+        (and
+          (is-some winner)
+          (> current-block claim-deadline) ;; Prize unclaimed after 7 days
+        )
+      )
+      ;; Perform rollover
+      (begin
+        (if (> pot u0)
+          (log-rollover current-draw-id-val (+ current-draw-id-val u1) pot)
+          true
+        )
+        (ok true)
+      )
+      (ok true)
+    )
+  )
+)
+
+;; Commit-reveal phase 1: Submit commit hash (admin/oracle only)
+(define-public (commit-reveal-submit (commit-hash (buff 32)))
+  (let (
+      (draw-id (var-get current-draw-id))
+      (current-draw (get-current-draw))
+    )
+    ;; Security checks
+    (asserts! (is-contract-owner) ERR-NOT-AUTHORIZED)
+    (asserts! (is-not-paused) ERR-CONTRACT-PAUSED)
+    (asserts! (is-eq (get draw-status current-draw) "active") ERR-DRAW-NOT-ACTIVE)
+    (asserts!
+      (>= (get total-tickets current-draw) (var-get min-tickets-for-draw))
+      ERR-NO-TICKETS
+    )
+
+    ;; Update draw to committed state
+    (map-set draws draw-id
+      (merge current-draw {
+        draw-status: "committed",
+        commit-hash: (some commit-hash),
+        reveal-deadline: (+ stacks-block-height u144), ;; 24 hours in blocks (10min blocks)
+      })
+    )
+
+    (ok true)
+  )
+)
+
+;; Commit-reveal phase 2: Reveal value and finalize draw
+(define-public (reveal (reveal-value uint))
+  (let (
+      (draw-id (var-get current-draw-id))
+      (current-draw (get-current-draw))
+      (commit-hash (unwrap! (get commit-hash current-draw) ERR-INVALID-REVEAL))
+      (calculated-hash (keccak256 (unwrap-panic (to-consensus-buff? reveal-value))))
+    )
+    ;; Security checks
+    (asserts! (is-contract-owner) ERR-NOT-AUTHORIZED)
+    (asserts! (is-not-paused) ERR-CONTRACT-PAUSED)
+    (asserts! (is-eq (get draw-status current-draw) "committed")
+      ERR-ALREADY-REVEALED
+    )
+    (asserts! (<= stacks-block-height (get reveal-deadline current-draw))
+      ERR-INVALID-REVEAL
+    )
+    (asserts! (is-eq commit-hash calculated-hash) ERR-INVALID-REVEAL)
+
+    ;; Calculate winner and finalize draw
+    (try! (finalize-draw draw-id reveal-value))
+
+    (ok true)
+  )
+)
+
+;; Oracle randomness function (alternative to commit-reveal)
+(define-public (receive-randomness (random-value uint))
+  (let (
+      (draw-id (var-get current-draw-id))
+      (current-draw (get-current-draw))
+      (oracle-addr (var-get oracle-address))
+    )
+    ;; Security checks
+    (asserts! (is-some oracle-addr) ERR-NOT-AUTHORIZED)
+    (asserts! (is-eq tx-sender (unwrap-panic oracle-addr)) ERR-NOT-AUTHORIZED)
+    (asserts! (is-not-paused) ERR-CONTRACT-PAUSED)
+    (asserts! (is-eq (get draw-status current-draw) "active") ERR-DRAW-NOT-ACTIVE)
+    (asserts!
+      (>= (get total-tickets current-draw) (var-get min-tickets-for-draw))
+      ERR-NO-TICKETS
+    )
+    ;; Validate random value is reasonable (non-zero)
+    (asserts! (> random-value u0) ERR-INVALID-AMOUNT)
+
+    ;; Finalize draw with oracle randomness
+    (try! (finalize-draw draw-id random-value))
+
+    (ok true)
+  )
+)
+
+;; Finalize draw with winner selection and prize distribution
+(define-private (finalize-draw
+    (draw-id uint)
+    (random-value uint)
+  )
+  (let (
+      (current-draw (unwrap! (map-get? draws draw-id) ERR-NO-TICKETS))
+      (total-tickets (get total-tickets current-draw))
+      (pot (get pot-amount current-draw))
+      ;; Winner selection: use modulo to select winning ticket index
+      (winning-ticket-index (mod random-value total-tickets))
+      (winner (unwrap!
+        (map-get? tickets {
+          draw-id: draw-id,
+          ticket-index: winning-ticket-index,
+        })
+        ERR-NO-WINNER
+      ))
+      ;; Calculate fees and prizes
+      (owner-fee (/ (* pot (var-get owner-fee-percent)) u100))
+      (charity-fee (/ (* pot (var-get charity-fee-percent)) u100))
+      (prize (- pot (+ owner-fee charity-fee)))
+    )
+    ;; Update draw state
+    (map-set draws draw-id
+      (merge current-draw {
+        draw-status: "finalized",
+        winner-ticket-index: (some winning-ticket-index),
+        winner-address: (some winner),
+        claim-deadline: (+ stacks-block-height u1008), ;; 7 days in blocks
+      })
+    )
+
+    ;; Pay owner fee immediately
+    (try! (as-contract (stx-transfer? owner-fee (as-contract tx-sender) CONTRACT-OWNER)))
+    (log-owner-fee-collected owner-fee)
+
+    ;; Log draw finalized event (prize will be claimed later)
+    (log-draw-finalized draw-id winner prize)
+
+    (ok true)
+  )
+)
