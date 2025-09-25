@@ -442,3 +442,216 @@
     (ok true)
   )
 )
+
+;; Claim prize function - allows winner to claim their prize
+(define-public (claim-prize (draw-id uint))
+  (let (
+      (draw-info (unwrap! (map-get? draws draw-id) ERR-NO-WINNER))
+      (winner (unwrap! (get winner-address draw-info) ERR-NO-WINNER))
+      (claim-deadline (get claim-deadline draw-info))
+      (pot (get pot-amount draw-info))
+      (owner-fee (/ (* pot (var-get owner-fee-percent)) u100))
+      (charity-fee (/ (* pot (var-get charity-fee-percent)) u100))
+      (prize (- pot (+ owner-fee charity-fee)))
+    )
+    ;; Security checks
+    (asserts! (is-not-paused) ERR-CONTRACT-PAUSED)
+    (asserts! (is-eq tx-sender winner) ERR-NOT-AUTHORIZED)
+    (asserts! (is-eq (get draw-status draw-info) "finalized") ERR-DRAW-NOT-ACTIVE)
+    (asserts! (<= stacks-block-height claim-deadline) ERR-CLAIM-EXPIRED)
+
+    ;; Mark draw as claimed by updating status
+    (map-set draws draw-id (merge draw-info { draw-status: "claimed" }))
+
+    ;; Handle charity and winner payment based on charity address
+    (match (var-get charity-address)
+      charity-addr
+      (begin
+        ;; Charity address exists: pay charity and winner separately
+        (try! (as-contract (stx-transfer? charity-fee (as-contract tx-sender) charity-addr)))
+        (log-charity-paid charity-fee charity-addr)
+        (try! (as-contract (stx-transfer? prize (as-contract tx-sender) winner)))
+        (log-draw-finalized draw-id winner prize)
+      )
+      ;; No charity address: give charity fee to winner as well
+      (let ((total-prize (+ prize charity-fee)))
+        (try! (as-contract (stx-transfer? total-prize (as-contract tx-sender) winner)))
+        (log-draw-finalized draw-id winner total-prize)
+      )
+    )
+
+    (ok true)
+  )
+)
+
+;; Admin Functions
+
+;; Set ticket price (admin only)
+(define-public (set-ticket-price (new-price uint))
+  (begin
+    (asserts! (is-contract-owner) ERR-NOT-AUTHORIZED)
+    (asserts! (> new-price u0) ERR-INVALID-AMOUNT)
+    (var-set ticket-price new-price)
+    (ok true)
+  )
+)
+
+;; Set owner fee percentage (admin only)
+(define-public (set-owner-fee-percent (new-percent uint))
+  (let ((charity-fee (var-get charity-fee-percent)))
+    (asserts! (is-contract-owner) ERR-NOT-AUTHORIZED)
+    (asserts! (<= new-percent u100) ERR-INVALID-AMOUNT)
+    ;; Ensure total fees don't exceed 50%
+    (asserts! (<= (+ new-percent charity-fee) u50) ERR-INVALID-FEE)
+    (var-set owner-fee-percent new-percent)
+    (ok true)
+  )
+)
+
+;; Set charity fee percentage (admin only)
+(define-public (set-charity-fee-percent (new-percent uint))
+  (let ((owner-fee (var-get owner-fee-percent)))
+    (asserts! (is-contract-owner) ERR-NOT-AUTHORIZED)
+    (asserts! (<= new-percent u100) ERR-INVALID-AMOUNT)
+    ;; Ensure total fees don't exceed 50%
+    (asserts! (<= (+ new-percent owner-fee) u50) ERR-INVALID-FEE)
+    (var-set charity-fee-percent new-percent)
+    (ok true)
+  )
+)
+
+;; Set charity address (admin only)
+(define-public (set-charity-address (new-address principal))
+  (begin
+    (asserts! (is-contract-owner) ERR-NOT-AUTHORIZED)
+    ;; Validate the principal by checking if it's a standard principal
+    (asserts! (is-standard new-address) ERR-NOT-AUTHORIZED)
+    (var-set charity-address (some new-address))
+    (ok true)
+  )
+)
+
+;; Set oracle address (admin only)
+(define-public (set-oracle-address (new-address principal))
+  (begin
+    (asserts! (is-contract-owner) ERR-NOT-AUTHORIZED)
+    ;; Validate the principal by checking if it's a standard principal
+    (asserts! (is-standard new-address) ERR-NOT-AUTHORIZED)
+    (var-set oracle-address (some new-address))
+    (ok true)
+  )
+)
+
+;; Pause/unpause contract (admin only)
+(define-public (set-contract-paused (paused bool))
+  (begin
+    (asserts! (is-contract-owner) ERR-NOT-AUTHORIZED)
+    (var-set contract-paused paused)
+    (ok true)
+  )
+)
+
+;; Set minimum tickets required for draw (admin only)
+(define-public (set-min-tickets-for-draw (min-tickets uint))
+  (begin
+    (asserts! (is-contract-owner) ERR-NOT-AUTHORIZED)
+    (asserts! (> min-tickets u0) ERR-INVALID-AMOUNT)
+    (var-set min-tickets-for-draw min-tickets)
+    (ok true)
+  )
+)
+
+;; Emergency withdraw (admin only)
+(define-public (emergency-withdraw)
+  (let ((balance (stx-get-balance (as-contract tx-sender))))
+    (asserts! (is-contract-owner) ERR-NOT-AUTHORIZED)
+    (try! (as-contract (stx-transfer? balance (as-contract tx-sender) CONTRACT-OWNER)))
+    (ok true)
+  )
+)
+
+;; Read-only functions for querying state
+
+(define-read-only (get-ticket-price)
+  (var-get ticket-price)
+)
+
+(define-read-only (get-fees)
+  {
+    owner-fee-percent: (var-get owner-fee-percent),
+    charity-fee-percent: (var-get charity-fee-percent),
+  }
+)
+
+(define-read-only (get-addresses)
+  {
+    charity-address: (var-get charity-address),
+    oracle-address: (var-get oracle-address),
+  }
+)
+
+(define-read-only (is-paused)
+  (var-get contract-paused)
+)
+
+(define-read-only (get-draw-info (draw-id uint))
+  (map-get? draws draw-id)
+)
+
+(define-read-only (get-ticket-owner
+    (draw-id uint)
+    (ticket-index uint)
+  )
+  (map-get? tickets {
+    draw-id: draw-id,
+    ticket-index: ticket-index,
+  })
+)
+
+(define-read-only (get-buyer-tickets
+    (draw-id uint)
+    (buyer principal)
+  )
+  (map-get? buyer-tickets {
+    draw-id: draw-id,
+    buyer: buyer,
+  })
+)
+
+;; Check if an address is the winner of a specific draw
+(define-read-only (is-winner
+    (draw-id uint)
+    (address principal)
+  )
+  (match (map-get? draws draw-id)
+    draw-info (match (get winner-address draw-info)
+      winner (is-eq winner address)
+      false
+    )
+    false
+  )
+)
+
+;; Get contract balance
+(define-read-only (get-contract-balance)
+  (stx-get-balance (as-contract tx-sender))
+)
+
+;; Get total tickets sold across all draws
+(define-read-only (get-total-draws)
+  (var-get current-draw-id)
+)
+
+;; Get all contract configuration
+(define-read-only (get-contract-config)
+  {
+    ticket-price: (var-get ticket-price),
+    owner-fee-percent: (var-get owner-fee-percent),
+    charity-fee-percent: (var-get charity-fee-percent),
+    min-tickets-for-draw: (var-get min-tickets-for-draw),
+    contract-paused: (var-get contract-paused),
+    charity-address: (var-get charity-address),
+    oracle-address: (var-get oracle-address),
+    current-draw-id: (var-get current-draw-id),
+  }
+)
